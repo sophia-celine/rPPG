@@ -7,7 +7,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import cv2
@@ -636,6 +636,7 @@ class SignalExtractorApp:
             "sinal_P1", "sinal_PVC", "sinal_ART", "sinal_CO2", "sinal_FC", "sinal_SpO2",
             "sinal_FR_impedancia", "sinal_FR_CO2",
             "NIBP sistólica (mmHg)", "NIBP diastólica (mmHg)", "NIBP média (mmHg)",
+            "interval_nibp",
             "sinal_ECG_Vn1", "sinal_ECG_Vn2",
             "video_path", "video_duration", "init_frame", "end_frame", "h5_file", "evolucoes_path",
             "Movement index", "Detection rate",
@@ -729,6 +730,7 @@ class SignalExtractorApp:
                     "sinal_resp", "sinal_P1", "sinal_PVC", "sinal_ART", "sinal_CO2",
                     "sinal_FC", "sinal_SpO2", "sinal_FR_impedancia", "sinal_FR_CO2",
                     "NIBP sistólica (mmHg)", "NIBP diastólica (mmHg)", "NIBP média (mmHg)",
+                    "interval_nibp",
                     "sinal_ECG_Vn1", "sinal_ECG_Vn2",
                     "video_path", "video_duration", "init_frame", "end_frame", "evolucoes_path",
                     "Movement index", "Detection rate",
@@ -746,11 +748,13 @@ class SignalExtractorApp:
                 return
             self.df = pd.read_csv(self.dataset_raw_file)
 
+            nibp_interval_added = "interval_nibp" not in self.df.columns
             novas_colunas = [
                 "init_time", "end_time", "sinal_ECG", "sinal_PPG", "sinal_resp",
                 "sinal_P1", "sinal_PVC", "sinal_ART", "sinal_CO2", "sinal_FC", "sinal_SpO2",
                 "sinal_FR_impedancia", "sinal_FR_CO2",
                 "NIBP sistólica (mmHg)", "NIBP diastólica (mmHg)", "NIBP média (mmHg)",
+                "interval_nibp",
                 "sinal_ECG_Vn1", "sinal_ECG_Vn2",
                 "video_path", "video_duration", "init_frame", "end_frame", "evolucoes_path",
                 "Movement index", "Detection rate",
@@ -761,7 +765,11 @@ class SignalExtractorApp:
 
             anonymization_columns_added = self._ensure_anonymization_columns(self.df)
             clinical_columns_added = self._ensure_clinical_columns(self.df)
-            if anonymization_columns_added or clinical_columns_added:
+            if (
+                nibp_interval_added
+                or anonymization_columns_added
+                or clinical_columns_added
+            ):
                 self.df.to_csv(self.dataset_raw_file, index=False)
             self.update_treeview()
         except Exception as e:
@@ -2027,6 +2035,7 @@ class SignalExtractorApp:
         local_init_time,
         local_end_time,
         numeric_signal_ids=(),
+        include_nibp_events=False,
     ):
         h5_files = [h5_file]
         nibp_history_files = set()
@@ -2066,6 +2075,7 @@ class SignalExtractorApp:
         numeric_records = {signal_id: [] for signal_id in numeric_ids}
         invalid_wave_ids = set()
         nibp_last_event = None
+        nibp_events = []
 
         def decode_numeric(packet, begin, end, timestamp):
             nonlocal nibp_last_event
@@ -2119,6 +2129,14 @@ class SignalExtractorApp:
                             if record[0] not in (0x0900, 0x0901, 0x0902)
                         ]
                     nibp_last_event = event_key
+                    nibp_events.append(
+                        {
+                            "received": float(timestamp),
+                            "marker_raw": marker,
+                            "pressure": pressure,
+                            "utc_offset": utc_offset,
+                        }
+                    )
             return records
 
         for current_h5 in h5_files:
@@ -2129,8 +2147,14 @@ class SignalExtractorApp:
                 with h5py.File(current_h5, "r") as hdf:
                     raw_packets = hdf["data"][:]
                     reception_times = hdf["data_timestamps"][:]
+                    timestamp_utc = hdf.attrs.get("timestamp_UTC", "")
             except (OSError, KeyError, TypeError, ValueError) as exc:
                 raise OSError(f"Não foi possível ler o arquivo H5 {current_h5}:\n{exc}") from exc
+
+            if isinstance(timestamp_utc, bytes):
+                timestamp_utc = timestamp_utc.decode("ascii", errors="replace")
+            utc_match = re.fullmatch(r"GMT([+-]\d+)", str(timestamp_utc))
+            utc_offset = int(utc_match.group(1)) if utc_match else 0
 
             if (
                 raw_packets.ndim != 2
@@ -2339,6 +2363,8 @@ class SignalExtractorApp:
             )
             loaded_signals[signal_id] = (dates, signal, mask, timestamps)
 
+        if include_nibp_events:
+            return loaded_signals, invalid_signal_ids, nibp_events
         return loaded_signals, invalid_signal_ids
 
     def visualize_saved_signals_for_selected(self):
@@ -2545,7 +2571,11 @@ class SignalExtractorApp:
         end_time = str(paciente.get("end_time", "")).strip()
 
         try:
-            loaded_signals, invalid_signal_ids = self._load_full_signals_by_id(
+            (
+                loaded_signals,
+                invalid_signal_ids,
+                nibp_events,
+            ) = self._load_full_signals_by_id(
                 paciente,
                 str(h5_file),
                 [details["id"] for details in signal_info.values()],
@@ -2562,16 +2592,12 @@ class SignalExtractorApp:
                     0x0901,
                     0x0902,
                 ),
+                include_nibp_events=True,
             )
         except (OSError, TypeError, ValueError) as exc:
             messagebox.showerror("Erro ao ler sinais", str(exc))
             return
 
-        nibp_signal_ids = {
-            0x0900: "NIBP sistólica (mmHg)",
-            0x0901: "NIBP diastólica (mmHg)",
-            0x0902: "NIBP média (mmHg)",
-        }
         try:
             target_datetime = self._patient_datetime(paciente)
         except (TypeError, ValueError) as exc:
@@ -2582,40 +2608,61 @@ class SignalExtractorApp:
             )
             return
 
-        target_timestamp = target_datetime.timestamp()
-        nibp_records = {}
-        for signal_id, column in nibp_signal_ids.items():
-            if signal_id not in loaded_signals:
-                continue
-            _, raw_values, _, timestamps = loaded_signals[signal_id]
-            nibp_records[signal_id] = {
-                float(timestamp): int(value)
-                for timestamp, value in zip(timestamps, raw_values)
-                if np.isfinite(timestamp) and np.isfinite(value)
-            }
-
-        if len(nibp_records) == len(nibp_signal_ids):
-            complete_nibp_timestamps = set.intersection(
-                *(set(records) for records in nibp_records.values())
-            )
-        else:
-            complete_nibp_timestamps = set()
         nibp_column_values = {}
-        preceding_timestamps = [
-            timestamp
-            for timestamp in complete_nibp_timestamps
-            if timestamp < target_timestamp
-        ]
-        if preceding_timestamps:
-            last_nibp_timestamp = max(preceding_timestamps)
+        preceding_events = []
+        for event in nibp_events:
+            marker = event["marker_raw"]
+            pressure = event["pressure"]
+            if (
+                len(pressure) == 3
+                and any(value > 0 for value in pressure)
+                and 0 < marker < 0xFFFFFFFF
+            ):
+                measurement_timestamp = marker + 43200
+                event_target_timestamp = target_datetime.replace(
+                    tzinfo=timezone(
+                        timedelta(hours=event["utc_offset"])
+                    )
+                ).timestamp()
+                if measurement_timestamp < event_target_timestamp:
+                    preceding_events.append(
+                        (
+                            measurement_timestamp,
+                            pressure,
+                            event_target_timestamp,
+                        )
+                    )
+
+        if preceding_events:
+            last_nibp_timestamp, last_nibp_pressures, event_target_timestamp = max(
+                preceding_events,
+                key=lambda event: event[0],
+            )
             nibp_column_values = {
-                column: nibp_records[signal_id][last_nibp_timestamp]
-                for signal_id, column in nibp_signal_ids.items()
+                "NIBP sistólica (mmHg)": (
+                    last_nibp_pressures[0]
+                    if last_nibp_pressures[0] > 0
+                    else pd.NA
+                ),
+                "NIBP diastólica (mmHg)": (
+                    last_nibp_pressures[1]
+                    if last_nibp_pressures[1] > 0
+                    else pd.NA
+                ),
+                "NIBP média (mmHg)": (
+                    last_nibp_pressures[2]
+                    if last_nibp_pressures[2] > 0
+                    else pd.NA
+                ),
+                "interval_nibp": round(
+                    (event_target_timestamp - last_nibp_timestamp) / 60,
+                    2,
+                ),
             }
         else:
             messagebox.showwarning(
                 "NIBP não encontrado",
-                "Não há um registro NIBP completo anterior ao horário "
+                "Não há uma medição NIBP válida anterior ao horário "
                 f"{target_datetime:%d/%m/%Y %H:%M:%S}.",
             )
 
@@ -2652,7 +2699,8 @@ class SignalExtractorApp:
                 f"({target_datetime:%d/%m/%Y %H:%M:%S}):\n"
                 f"Sistólica: {nibp_column_values['NIBP sistólica (mmHg)']} mmHg\n"
                 f"Diastólica: {nibp_column_values['NIBP diastólica (mmHg)']} mmHg\n"
-                f"Média: {nibp_column_values['NIBP média (mmHg)']} mmHg",
+                f"Média: {nibp_column_values['NIBP média (mmHg)']} mmHg\n"
+                f"Intervalo: {nibp_column_values['interval_nibp']} minutos",
             )
 
         if not loaded_signals:
