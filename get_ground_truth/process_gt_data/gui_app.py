@@ -1330,17 +1330,32 @@ class SignalExtractorApp:
         self.clinical_data_app = None
 
     def _save_clinical_data(self, row_index, values):
+        patient_key = ClinicalDataApp._patient_group_key(
+            self.df.at[row_index, "Id do paciente"]
+        )
+        matching_indices = (
+            [
+                index
+                for index, patient_id in self.df["Id do paciente"].items()
+                if ClinicalDataApp._patient_group_key(patient_id) == patient_key
+            ]
+            if patient_key
+            else [row_index]
+        )
         previous_values = {
-            column: self.df.at[row_index, column] for column in values
+            (index, column): self.df.at[index, column]
+            for index in matching_indices
+            for column in values
         }
-        for column, value in values.items():
-            self.df.at[row_index, column] = value
+        for index in matching_indices:
+            for column, value in values.items():
+                self.df.at[index, column] = value
 
         try:
             self.df.to_csv(self.dataset_raw_file, index=False)
         except (OSError, PermissionError, ValueError):
-            for column, value in previous_values.items():
-                self.df.at[row_index, column] = value
+            for (index, column), value in previous_values.items():
+                self.df.at[index, column] = value
             raise
 
     def load_clinical_data_for_selected(self):
@@ -2436,13 +2451,20 @@ class SignalExtractorApp:
         fig.tight_layout()
         plt.show()
 
-    def _choose_additional_signals_to_save(self, signal_names):
+    def _choose_additional_signals(
+        self,
+        signal_names,
+        title,
+        prompt,
+        confirm_text,
+        empty_text=None,
+    ):
         dialog = tk.Toplevel(self.root)
-        dialog.title("Selecionar sinais para salvar")
+        dialog.title(title)
         dialog.transient(self.root)
         dialog.resizable(False, False)
 
-        tk.Label(dialog, text="Selecione os sinais que deseja salvar:").pack(
+        tk.Label(dialog, text=prompt).pack(
             padx=20,
             pady=(15, 8),
             anchor="w",
@@ -2467,10 +2489,16 @@ class SignalExtractorApp:
 
         button_frame = tk.Frame(dialog)
         button_frame.pack(pady=15)
-        ttk.Button(button_frame, text="Salvar selecionados", command=finish_selection).pack(
+        ttk.Button(button_frame, text=confirm_text, command=finish_selection).pack(
             side=tk.LEFT,
             padx=5,
         )
+        if empty_text is not None:
+            ttk.Button(
+                button_frame,
+                text=empty_text,
+                command=lambda: (result.update(selected=[]), dialog.destroy()),
+            ).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="Cancelar", command=dialog.destroy).pack(
             side=tk.LEFT,
             padx=5,
@@ -2479,6 +2507,14 @@ class SignalExtractorApp:
         dialog.grab_set()
         self.root.wait_window(dialog)
         return result["selected"]
+
+    def _choose_additional_signals_to_save(self, signal_names):
+        return self._choose_additional_signals(
+            signal_names,
+            title="Selecionar sinais para salvar",
+            prompt="Selecione os sinais que deseja salvar:",
+            confirm_text="Salvar selecionados",
+        )
 
     def add_additional_signals_for_selected(self):
         selected_item = self.tree.selection()
@@ -2736,8 +2772,18 @@ class SignalExtractorApp:
             )
             return
 
+        selected_to_visualize = self._choose_additional_signals(
+            valid_names,
+            title="Selecionar sinais para visualizar",
+            prompt="Selecione os sinais que deseja visualizar:",
+            confirm_text="Visualizar selecionados",
+            empty_text="Não visualizar nenhum",
+        )
+        if selected_to_visualize is None:
+            return
+
         signal_groups = {}
-        for name in valid_names:
+        for name in selected_to_visualize:
             if name.startswith("ECG"):
                 group = "ECG"
             elif name in ("P1", "ART"):
@@ -2790,16 +2836,10 @@ class SignalExtractorApp:
             plt.show()
             plt.close(fig)
 
-        if not messagebox.askyesno(
-            "Salvar sinais adicionais",
-            "Deseja salvar algum dos sinais exibidos?",
-        ):
-            return
-
         if not all(self._is_filled(value) for value in (date_str, init_time, end_time)):
             messagebox.showwarning(
                 "Intervalo não selecionado",
-                "O paciente não possui um intervalo salvo. Os sinais foram exibidos completos, mas não há um trecho para salvar.",
+                "O paciente não possui um intervalo salvo. Não é possível salvar um trecho dos sinais.",
             )
             return
 
@@ -2814,8 +2854,10 @@ class SignalExtractorApp:
             )
             return
 
-        selected_names = self._choose_additional_signals_to_save(signals_with_interval)
-        if not selected_names:
+        selected_names = self._choose_additional_signals_to_save(
+            signals_with_interval
+        )
+        if selected_names is None or not selected_names:
             return
 
         date_for_filename = date_str.replace("/", "-")

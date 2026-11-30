@@ -116,6 +116,19 @@ class ClinicalDataApp:
             and str(value).strip().lower() not in ("", "nan", "none")
         )
 
+    @staticmethod
+    def _patient_group_key(value):
+        if not ClinicalDataApp._is_filled(value):
+            return ""
+
+        patient_id = str(value).strip().lower()
+        base_id, separator, suffix = patient_id.rpartition(".")
+        if separator and suffix.isdigit():
+            patient_id = base_id
+        if patient_id.isdigit():
+            return patient_id.zfill(7)
+        return patient_id
+
     def _build_ui(self):
         self.root.configure(bg="#10131a")
         self.root.columnconfigure(0, weight=1)
@@ -382,7 +395,11 @@ class ClinicalDataApp:
                     parent=self.root,
                 )
 
-        self._open_editor(int(index))
+        index = int(index)
+        self._open_editor(
+            index,
+            initial_values=self._clinical_prefill_values(index),
+        )
 
     @staticmethod
     def _resolve_evolution_path(row):
@@ -441,14 +458,50 @@ class ClinicalDataApp:
         else:
             subprocess.Popen(["xdg-open", str(path)])
 
-    def _open_editor(self, index):
+    def _clinical_prefill_values(self, index):
+        row = self.df.loc[index]
+        if any(self._is_filled(row[column]) for column in CLINICAL_COLUMNS.values()):
+            return {}
+
+        patient_key = self._patient_group_key(row["Id do paciente"])
+        if not patient_key:
+            return {}
+
+        position = next(
+            (
+                position
+                for position, row_index in enumerate(self.df.index)
+                if row_index == index
+            ),
+            None,
+        )
+        if position is None:
+            return {}
+
+        for _, previous_row in self.df.iloc[:position].iloc[::-1].iterrows():
+            if self._patient_group_key(previous_row["Id do paciente"]) != patient_key:
+                continue
+            if any(
+                self._is_filled(previous_row[column])
+                for column in CLINICAL_COLUMNS.values()
+            ):
+                return {
+                    column: previous_row[column]
+                    for column in CLINICAL_COLUMNS.values()
+                }
+        return {}
+
+    def _open_editor(self, index, initial_values=None):
         existing_window = self.editors.get(index)
         if existing_window is not None and existing_window.winfo_exists():
             existing_window.lift()
             existing_window.focus_set()
             return
 
-        row = self.df.loc[index]
+        row = self.df.loc[index].copy()
+        if initial_values:
+            for column, value in initial_values.items():
+                row[column] = value
         window = tk.Toplevel(self.root)
         self.editors[index] = window
         window.title(f"Dados clínicos - {self._display_value(row['Id do paciente'])}")
@@ -745,7 +798,7 @@ class ClinicalDataApp:
             or len(muc) > 250
             or len(allergy) > 250
             or len(dva_value) > 100
-            or len(prescription) > 500
+            or len(prescription) > 600
         ):
             messagebox.showerror(
                 "Texto muito longo",
