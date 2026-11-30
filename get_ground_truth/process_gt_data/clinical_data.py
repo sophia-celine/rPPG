@@ -113,7 +113,7 @@ class ClinicalDataApp:
     def _is_filled(value):
         return (
             not pd.isna(value)
-            and str(value).strip().lower() not in ("", "nan", "none")
+            and str(value).strip().lower() not in ("", "nan", "none", "false")
         )
 
     @staticmethod
@@ -460,7 +460,17 @@ class ClinicalDataApp:
 
     def _clinical_prefill_values(self, index):
         row = self.df.loc[index]
-        if any(self._is_filled(row[column]) for column in CLINICAL_COLUMNS.values()):
+        empty_columns = [
+            column
+            for column in CLINICAL_COLUMNS.values()
+            if not self._is_filled(row[column])
+        ]
+        if not empty_columns:
+            return {}
+
+        patient_id = str(row["Id do paciente"]).strip().lower()
+        _, separator, entry_number = patient_id.rpartition(".")
+        if not separator or not entry_number.isdigit() or int(entry_number) == 0:
             return {}
 
         patient_key = self._patient_group_key(row["Id do paciente"])
@@ -481,14 +491,11 @@ class ClinicalDataApp:
         for _, previous_row in self.df.iloc[:position].iloc[::-1].iterrows():
             if self._patient_group_key(previous_row["Id do paciente"]) != patient_key:
                 continue
-            if any(
-                self._is_filled(previous_row[column])
-                for column in CLINICAL_COLUMNS.values()
-            ):
-                return {
-                    column: previous_row[column]
-                    for column in CLINICAL_COLUMNS.values()
-                }
+            return {
+                column: previous_row[column]
+                for column in empty_columns
+                if self._is_filled(previous_row[column])
+            }
         return {}
 
     def _open_editor(self, index, initial_values=None):
@@ -499,6 +506,9 @@ class ClinicalDataApp:
             return
 
         row = self.df.loc[index].copy()
+        for column in CLINICAL_COLUMNS.values():
+            if not self._is_filled(row[column]):
+                row[column] = ""
         if initial_values:
             for column, value in initial_values.items():
                 row[column] = value
