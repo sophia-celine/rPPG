@@ -1067,7 +1067,7 @@ class BlurRegionsApp:
                 landmarks_path,
                 regions,
                 ffmpeg_path,
-                blur_sigma=22.0,
+                blur_sigma=40,
                 progress=lambda done, total: self.messages.put(("progress", (done, total))),
             )
             self.messages.put(
