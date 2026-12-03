@@ -20,20 +20,40 @@ class rPPGAnalysis:
                  ecg_data_path: Path,
                  ppg_data_path: str | Path | None,
                  respiration_data_path: str | Path | None,
+                 hr_data_path: str | Path | None,
+                 rr_data_path: str | Path | None,
                  rPPG_folder_path: Path,
                  hr_window_size: int,
                  respiration_window_size: int,
+                 hr_gt: str = 'hr_data',
                  auto_run: bool = False,
                  language: str = "pt"):
         """Create analysis object.
 
         If `auto_run` is False (default), heavy operations are deferred
         and must be triggered by calling `run()`.
+
+        Args:
+            video_path: Path to the video being analyzed.
+            ecg_data_path: Path to the file containing the ECG signal.
+            ppg_data_path: Path to the PPG signal file, if available.
+            respiration_data_path: Path to the respiratory signal file, if available.
+            hr_data_path: Path to the heart rate data file, if available.
+            rr_data_path: Path to the respiratory rate data file, if available.
+            rPPG_folder_path: Directory containing the generated rPPG signals.
+            hr_window_size: Duration, in seconds, of each heart rate analysis window.
+            respiration_window_size: Duration, in seconds, of each respiratory analysis window.
+            hr_gt: Selected source for the heart rate reference.
+            auto_run: If `True`, runs the analysis during initialization.
+            language: Language code used for plot labels and messages.
+
         """
         self.video_path = video_path
         self.gt_ecg_path = ecg_data_path
         self.gt_ppg_path = ppg_data_path
         self.gt_respiration_path = respiration_data_path
+        self.gt_hr_path = hr_data_path
+        self.gt_rr_path = rr_data_path
         self.rPPG_folder_path = rPPG_folder_path
         self.ecg_sample_rate = 250
         self.gt_ppg_sample_rate = 62.5
@@ -43,6 +63,7 @@ class rPPGAnalysis:
         self.translations = self._load_translations(language)
         self.hr_lowcut = 0.5
         self.hr_highcut = 3.3
+        self.hr_gt = hr_gt
 
         # lightweight config
         self.hr_window_size = hr_window_size
@@ -116,10 +137,10 @@ class rPPGAnalysis:
                 sampling_rate=fs,
                 correct_artifacts=True,
                 method='promac',
-                # method='engzeemod2012', #-- fc mt bom, picos mt bons mas errou alguns picos
-                # method='manikandan2012', #-- fc mt bom, pico com um pouco de thresh
-                # method='khamis2016', #-- fc mt bom, pico com mt thresh
-                # method='promac', #-- fc mt bom, pico bom
+                # method='engzeemod2012', # Very good HR estimate and peaks, but some peaks were missed
+                # method='manikandan2012', # Very good HR estimate; peak threshold is slightly low
+                # method='khamis2016', # Very good HR estimate; peak threshold is too high
+                # method='promac', # Very good HR estimate and peak detection
             )
             signals["ECG_Clean"] = ecg_cleaned
             signals["ECG_Raw"] = segment
@@ -162,7 +183,7 @@ class rPPGAnalysis:
 
     @staticmethod
     def _berger_algorithm(peak_times, fs_target, duration):
-        """Implementa o Algoritmo de Berger para re-amostragem da modulação de frequência."""
+        """Implement the Berger algorithm to resample frequency modulation."""
         t_new = np.arange(0, duration, 1/fs_target)
         y_new = np.zeros_like(t_new)
         dt = 1/fs_target
@@ -172,7 +193,7 @@ class rPPGAnalysis:
             acc = 0
             for j in range(len(peak_times) - 1):
                 p1, p2 = peak_times[j], peak_times[j+1]
-                # Calcula a contribuição de cada intervalo IBI na janela do novo passo de tempo
+                # Calculate each IBI interval's contribution within the new time-step window.
                 overlap = max(0, min(t_end, p2) - max(t_start, p1))
                 if overlap > 0:
                     acc += overlap * (1.0 / (p2 - p1))
@@ -212,7 +233,7 @@ class rPPGAnalysis:
         return filtered_signals
     
     def _load_respiratory_signal(self):
-        """Lê o arquivo de referência e calcula RR por janelas."""
+        """Read the reference file and calculate RR in windows."""
         if not self.gt_respiration_path:
             return None, None
 
@@ -223,7 +244,7 @@ class rPPGAnalysis:
                 sig = sig[0, :] if sig.shape[0] < sig.shape[1] else sig[:, 0]
                 t = np.linspace(0, len(sig)/self.gt_respiration_sample_rate, len(sig))
         except Exception as e:
-            print(f"Erro ao ler referência {self.gt_respiration_path}: {e}")
+            print(f"Error reading reference {self.gt_respiration_path}: {e}")
             return None, None
         win_samples = int(self.respiration_window_size * self.gt_respiration_sample_rate)
         n_windows = len(sig) // win_samples
@@ -248,16 +269,16 @@ class rPPGAnalysis:
         return fps
 
     def _get_bvp_features(self, segment, fs):
-        """Detecta picos e vales no sinal rPPG para extração de modulações."""
-        # Filtro para realçar o sinal de pulso
+        """Detect peaks and troughs in the rPPG signal to extract modulations."""
+        # Filter to enhance the pulse signal.
         clean_sig = self.bandpass_filter(segment, 0.1, 4, fs)
         
-        # Distância mínima entre picos baseada em fisiologia (~130 RPM)
+        # Minimum peak distance based on physiology (~130 BPM).
         min_dist = int(fs * 0.45)
         peaks, _ = find_peaks(clean_sig, distance=min_dist)
         troughs, _ = find_peaks(-clean_sig, distance=min_dist)
         
-        # Alinhamento de pares (Vale anterior ao Pico correspondente)
+        # Pair each trough with the following peak.
         pairs = []
         for tr in troughs:
             next_pks = peaks[peaks > tr]
@@ -350,68 +371,68 @@ class rPPGAnalysis:
     def _sync_and_correlate(self, raw_rppg, raw_ppg):
         try:
 
-            # Tratamento para arquivos com múltiplas linhas (ex: Sinal, HR, Time)
+            # Handle files with multiple rows (e.g., signal, HR, and time).
             if raw_ppg.ndim > 1:
                 raw_ppg = raw_ppg[0, :] if raw_ppg.shape[0] < raw_ppg.shape[1] else raw_ppg[:, 0]
             if raw_rppg.ndim > 1:
                 raw_rppg = raw_rppg[0, :] if raw_rppg.shape[0] < raw_rppg.shape[1] else raw_rppg[:, 0]
                 
         except Exception as e:
-            print(f"Erro ao carregar arquivos: {e}")
+            print(f"Error loading files: {e}")
             return None, None, None, None
 
         if np.all(np.asarray(raw_ppg) == 0):
             print("Null PPG signal.")
             return None, None, None, None
 
-        # 2. Reamostragem baseada no tempo real (considerando frequências diferentes)
+        # 2. Resample based on real time (accounting for different sampling rates).
         fs_common = max(self.video_fps, self.gt_ppg_sample_rate)
                 
-        # Duração em segundos baseada na frequência de cada um
+        # Duration in seconds based on each signal's sampling rate.
         dur_rppg = (len(raw_rppg) - 1) / self.video_fps
         dur_ppg = (len(raw_ppg) - 1) / self.gt_ppg_sample_rate
         
         t_rppg_orig = np.linspace(0, dur_rppg, len(raw_rppg))
         t_ppg_orig = np.linspace(0, dur_ppg, len(raw_ppg))
         
-        # Novos eixos de tempo na frequência comum
+        # New time axes at the common sampling rate.
         t_new_rppg = np.linspace(0, dur_rppg, int(dur_rppg * fs_common))
         t_new_ppg = np.linspace(0, dur_ppg, int(dur_ppg * fs_common))
         
         rppg_resampled = interp1d(t_rppg_orig, raw_rppg, kind='cubic')(t_new_rppg)
         ppg_resampled = interp1d(t_ppg_orig, raw_ppg, kind='cubic')(t_new_ppg)
 
-        # 3. Normalização (Essencial para Cross-Correlation e Pearson)
+        # 3. Normalize (essential for cross-correlation and Pearson correlation).
         rppg_norm = self.normalize_signal(rppg_resampled)
         ppg_norm = self.normalize_signal(ppg_resampled)
 
-        # 4. Cross-Correlation para Sincronização
-        # A função correlate retorna a correlação para todos os possíveis deslocamentos (lags)
+        # 4. Cross-correlation for synchronization.
+        # The correlate function returns correlations for all possible shifts (lags).
         correlation = signal.correlate(ppg_norm, rppg_norm, mode='full')
         lags = signal.correlation_lags(len(ppg_norm), len(rppg_norm), mode='full')
         
-        # O lag ideal é onde a correlação é máxima
+        # The optimal lag is where the correlation is highest.
         best_lag = lags[np.argmax(correlation)]
         
-        # 5. Alinhamento dos sinais com base no lag
+        # 5. Align the signals based on the lag.
         if best_lag > 0:
-            # PPG está atrasado em relação ao rPPG
+            # PPG is delayed relative to rPPG.
             synced_ppg = ppg_norm[best_lag:]
             synced_rppg = rppg_norm[:len(synced_ppg)]
         elif best_lag < 0:
-            # rPPG está atrasado em relação ao PPG
+            # rPPG is delayed relative to PPG.
             synced_rppg = rppg_norm[abs(best_lag):]
             synced_ppg = ppg_norm[:len(synced_rppg)]
         else:
             synced_rppg = rppg_norm
             synced_ppg = ppg_norm
 
-        # Garantir que terminem com o mesmo tamanho após o corte
+        # Ensure both signals have the same length after trimming.
         min_len = min(len(synced_ppg), len(synced_rppg))
         synced_ppg = synced_ppg[:min_len]
         synced_rppg = synced_rppg[:min_len]
 
-        # 6. Cálculo do Coeficiente de Pearson
+        # 6. Calculate the Pearson correlation coefficient.
         coef_pearson, p_valor = pearsonr(synced_ppg, synced_rppg)
 
         return coef_pearson, best_lag, synced_rppg, synced_ppg
@@ -451,7 +472,7 @@ class rPPGAnalysis:
         return fft_hr
     
     def _estimate_rr_fft(self, sig, fs, rr_min=4, rr_max=65):
-        """Estima a RR encontrando o pico de energia no espectro usando periodograma."""
+        """Estimate RR by finding the spectral energy peak using a periodogram."""
         low_pass = rr_min / 60
         high_pass = rr_max / 60
 
@@ -483,26 +504,26 @@ class rPPGAnalysis:
                 seg = self.rppg_signals[method][i*win_samples : (i+1)*win_samples]
                 p_idx, t_idx, pairs = self._get_bvp_features(seg, self.video_fps)
                 
-                if len(pairs) < 8: # Mínimo de pulsos para análise espectral válida
+                if len(pairs) < 8:  # Minimum number of pulses for valid spectral analysis.
                     for k in results: results[k].append(np.nan)
                     continue
                     
                 t_orig = np.arange(len(seg)) / self.video_fps
                 t_target = np.arange(0, self.respiration_window_size, 1/self.resp_modulation_resample)
                 
-                # --- Extração e Re-amostragem das Modulações ---
+                # --- Extract and resample the modulations ---
                 
-                # 1. Baseline Wander (BW) - Interpolação Linear
+                # 1. Baseline wander (BW) - linear interpolation.
                 bw_t = [(t_orig[tr] + t_orig[pk])/2 for tr, pk in pairs]
                 bw_v = [(seg[tr] + seg[pk])/2 for tr, pk in pairs]
                 sig_bw = interp1d(bw_t, bw_v, kind='linear', fill_value='extrapolate')(t_target)
                 
-                # 2. Amplitude (AM) - Interpolação Linear
+                # 2. Amplitude (AM) - linear interpolation.
                 am_t = [(t_orig[tr] + t_orig[pk])/2 for tr, pk in pairs]
                 am_v = [seg[pk] - seg[tr] for tr, pk in pairs]
                 sig_am = interp1d(am_t, am_v, kind='linear', fill_value='extrapolate')(t_target)
                 
-                # 3. Frequência (FM) - Algoritmo de Berger
+                # 3. Frequency (FM) - Berger algorithm.
                 fm_t = t_orig[p_idx]
                 _, sig_fm = self._berger_algorithm(fm_t, self.resp_modulation_resample, self.respiration_window_size)
 
@@ -510,12 +531,12 @@ class rPPGAnalysis:
                 results['sig_am'].append(sig_am)
                 results['sig_fm'].append(sig_fm)
                 
-                # --- Estimativa Espectral (FFT) ---
+                # --- Spectral estimation (FFT) ---
                 rr_bw = self._estimate_rr_fft(sig_bw, self.resp_modulation_resample)
                 rr_am = self._estimate_rr_fft(sig_am, self.resp_modulation_resample)
                 rr_fm = self._estimate_rr_fft(sig_fm, self.resp_modulation_resample)
                 
-                # --- Fusão Robusta ---
+                # --- Robust fusion ---
                 ests = np.array([rr_bw, rr_am, rr_fm])
                 if not np.any(np.isnan(ests)):
                     mean_rr = np.mean(ests)
@@ -527,7 +548,7 @@ class rPPGAnalysis:
                 else:
                     for k in results: results[k].append(np.nan)
 
-            # Concatenar sinais para plotagem temporal
+            # Concatenate signals for time-domain plotting.
             for k in ['sig_bw', 'sig_am', 'sig_fm']:
                 if results[k]:
                     results[k] = np.concatenate(results[k])
@@ -681,11 +702,11 @@ class rPPGAnalysis:
             cols = 1
         rows = int(np.ceil(len(methods) / cols))
     
-        # --- FIGURA 1: Espectrogramas ---
+        # --- FIGURE 1: Spectrograms ---
         fig_spec, axes_spec = plt.subplots(rows, cols, figsize=(15, 4 * rows), squeeze=False)
         axes_spec = axes_spec.flatten()
     
-        # --- FIGURA 2: Espectro de Potência (PSD) ---
+        # --- FIGURE 2: Power spectral density (PSD) ---
         fig_psd, axes_psd = plt.subplots(rows, cols, figsize=(15, 4 * rows), squeeze=False)
         axes_psd = axes_psd.flatten()
         filtered_signals = self._filter_rppg_signals(lowcut=self.hr_lowcut, highcut=self.hr_highcut)
@@ -694,11 +715,11 @@ class rPPGAnalysis:
             method_name = methods[i]
             rppg_signal = filtered_signals[method_name]
     
-            # Definir NFFT para alta resolução (Zero-padding)
+            # Set NFFT for high resolution (zero-padding).
             nfft_val = self._1bpm_resolution(len(rppg_signal), self.video_fps)
 
-            # 1. Cálculo do Espectrograma
-            # Usamos nfft para suavizar a imagem do espectrograma
+            # 1. Calculate the spectrogram.
+            # Use nfft to smooth the spectrogram image.
             f, t, Sxx = signal.spectrogram(rppg_signal, fs=self.video_fps, nperseg=min(len(rppg_signal), 256), 
                                             noverlap=128, nfft=nfft_val)
             
@@ -713,13 +734,13 @@ class rPPGAnalysis:
             cbar.set_label('dB', fontsize=fontsize)
             cbar.ax.tick_params(labelsize=labelsize)
 
-            # 2. Cálculo do Espectro de Potência (Welch ou Periodograma)
+            # 2. Calculate the power spectrum (Welch or periodogram).
             freqs, psd = signal.periodogram(rppg_signal, fs=self.video_fps, nfft=nfft_val, detrend='constant')
             
             ax_p = axes_psd[i]
             ax_p.plot(freqs, psd, color='tab:green', linewidth=2)
             
-            # Encontrar e marcar o pico principal (Frequência Cardíaca estimada)
+            # Find and mark the main peak (estimated heart rate).
             mask = (freqs >= self.hr_lowcut) & (freqs <= self.hr_highcut)
             if np.any(mask):
                 peak_idx = np.argmax(psd[mask])
@@ -734,7 +755,7 @@ class rPPGAnalysis:
             ax_p.set_xlim(0, self.hr_highcut + 1)
             ax_p.grid(True, alpha=0.3)
     
-        # Remover eixos extras
+        # Remove extra axes.
         for j in range(len(self.rppg_signals), len(axes_spec)):
             fig_spec.delaxes(axes_spec[j])
             fig_psd.delaxes(axes_psd[j])
@@ -864,7 +885,7 @@ class rPPGAnalysis:
 
         Call this explicitly when you want to perform I/O and compute results.
         """
-        # populate video metadata
+        # Populate video metadata.
         self.frame_count = self._get_frame_count()
         self.video_fps = self._get_video_fps()
 
@@ -872,7 +893,7 @@ class rPPGAnalysis:
             print(f"Warning: Video duration ({self.frame_count / self.video_fps:.2f}s) is shorter than HR window size ({self.hr_window_size}s).")
             return
 
-        # load signals and compute HR values
+        # Load signals and compute HR values.
         self.rppg_signals = self._load_rppg_signals()
         self.ecg_hr_values = self._estimate_hr_ecg()
         self.rppg_hr_values = self._estimate_hr_rppg()
