@@ -1,5 +1,6 @@
 import csv
 from pathlib import Path
+import re
 from rPPGAnalysis import rPPGAnalysis
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 from copy import deepcopy
@@ -57,7 +58,7 @@ def save_results(results: dict, output_path: str | Path) -> None:
 
 def find_patient_info(
     root_path: str | Path,
-) -> tuple[str, str, str | None, str | None, str]:
+) -> tuple[str, str, str | None, str | None, str, str | None, str | None]:
     root_path = Path(root_path).expanduser().resolve()
     if not root_path.is_dir():
         raise NotADirectoryError(f"Root path is not a directory: {root_path}")
@@ -104,8 +105,12 @@ def find_patient_info(
             "ECG CSV file",
             [
                 path for path in files
-                if path.name.casefold().startswith("ecg")
-                and path.suffix.casefold() == ".csv"
+                if path.suffix.casefold() == ".csv"
+                and re.fullmatch(
+                    r"ecg_\d{2}-\d{2}-\d{4}_\d+_\d{2}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}",
+                    path.stem,
+                    flags=re.IGNORECASE,
+                )
             ],
         )),
         find_optional_unique(
@@ -128,6 +133,22 @@ def find_patient_info(
             "BVP directory",
             [path for path in directories if path.name.casefold() == "bvp_results"],
         )),
+        find_optional_unique(
+            "heart rate CSV file",
+            [
+                path for path in files
+                if path.name.casefold().startswith("heart_rate")
+                and path.suffix.casefold() == ".csv"
+            ],
+        ),
+        find_optional_unique(
+            "respiratory rate impedance CSV file",
+            [
+                path for path in files
+                if path.name.casefold().startswith("respiratory_rate_impedance")
+                and path.suffix.casefold() == ".csv"
+            ],
+        ),
     )
 
 def list_patients(root_path: Path) -> list[str]:
@@ -170,7 +191,15 @@ if __name__ == "__main__":
 
     for patient_path in patients_paths:
         try:
-            VIDEO_PATH, ECG_DATA_PATH, PPG_DATA_PATH, RESPIRATION_DATA_PATH, RPPG_FOLDER_PATH = find_patient_info(patient_path)
+            (
+                VIDEO_PATH,
+                ECG_DATA_PATH,
+                PPG_DATA_PATH,
+                RESPIRATION_DATA_PATH,
+                RPPG_FOLDER_PATH,
+                HR_DATA_PATH,
+                RR_DATA_PATH,
+            ) = find_patient_info(patient_path)
             patient = Path(str(patient_path).replace("\\", "/").rstrip("/")).name
             patients_info[patient] = {
                 "video_path": VIDEO_PATH,   
@@ -178,6 +207,8 @@ if __name__ == "__main__":
                 "ppg_data_path": PPG_DATA_PATH,
                 "respiration_data_path": RESPIRATION_DATA_PATH,
                 "rppg_folder_path": RPPG_FOLDER_PATH,
+                "hr_data_path": HR_DATA_PATH,
+                "rr_data_path": RR_DATA_PATH,
             }
         except (FileNotFoundError, ValueError) as e:
             print(f"Error processing patient at {patient_path}: {e}")
@@ -207,6 +238,8 @@ if __name__ == "__main__":
             ecg_data_path=patient_info["ecg_data_path"],
             ppg_data_path=patient_info["ppg_data_path"],
             respiration_data_path=patient_info["respiration_data_path"],
+            hr_data_path=patient_info["hr_data_path"],
+            rr_data_path=patient_info["rr_data_path"],
             rPPG_folder_path=patient_info["rppg_folder_path"],
             hr_window_size=HR_WINDOW_SIZE,
             respiration_window_size=RESPIRATION_WINDOW_SIZE,

@@ -16,6 +16,16 @@ from scipy.sparse import spdiags
 import neurokit2 as nk
 
 class rPPGAnalysis:
+    """Analyze rPPG signals and compare heart and respiratory rates.
+
+    Processing methods:
+        - `calculate_hr_metrics`: Calculates HR metrics for each rPPG method.
+        - `compare_rppg_ppg`: Synchronizes rPPG and PPG signals and calculates their correlation.
+        - `calculate_rr_metrics`: Calculates respiratory-rate metrics against the reference.
+
+    `run()` executes these processing steps and stores their results on the instance.
+    """
+
     def __init__(self, video_path: Path,
                  ecg_data_path: Path,
                  ppg_data_path: str | Path | None,
@@ -25,7 +35,8 @@ class rPPGAnalysis:
                  rPPG_folder_path: Path,
                  hr_window_size: int,
                  respiration_window_size: int,
-                 hr_gt: str = 'hr_data',
+                 gt_hr: str = 'hr_data',
+                 gt_rr: str = 'rr_data',
                  auto_run: bool = False,
                  language: str = "pt"):
         """Create analysis object.
@@ -43,7 +54,8 @@ class rPPGAnalysis:
             rPPG_folder_path: Directory containing the generated rPPG signals.
             hr_window_size: Duration, in seconds, of each heart rate analysis window.
             respiration_window_size: Duration, in seconds, of each respiratory analysis window.
-            hr_gt: Selected source for the heart rate reference.
+            gt_hr: Selected source for the heart rate reference ('hr_data', 'ecg', or 'ppg').
+            gt_rr: Selected source for the respiratory rate reference ('rr_impedance_data', 'impedance_signal', 'rr_co2_data', 'ecg' or 'ppg').
             auto_run: If `True`, runs the analysis during initialization.
             language: Language code used for plot labels and messages.
 
@@ -58,12 +70,15 @@ class rPPGAnalysis:
         self.ecg_sample_rate = 250
         self.gt_ppg_sample_rate = 62.5
         self.gt_respiration_sample_rate = 125
+        self.hr_data_sample_rate = 1
+        self._rr_data_sample_rate = 1
         self.resp_modulation_resample = 4
         self.language = language
         self.translations = self._load_translations(language)
         self.hr_lowcut = 0.5
         self.hr_highcut = 3.3
-        self.hr_gt = hr_gt
+        self.gt_hr = gt_hr
+        self.gt_rr = gt_rr
 
         # lightweight config
         self.hr_window_size = hr_window_size
@@ -78,6 +93,7 @@ class rPPGAnalysis:
         self.video_fps = None
         self.rppg_signals = None
         self.ecg_hr_values = None
+        self.gt_hr_values = None
         self.rppg_hr_values = None
         self.hr_results = None
         self.correlation_results = None
@@ -233,7 +249,7 @@ class rPPGAnalysis:
         return filtered_signals
     
     def _load_respiratory_signal(self):
-        """Read the reference file and calculate RR in windows."""
+        """Read the reference file and calculate RR in windows. Returns the RR values and the raw signal."""
         if not self.gt_respiration_path:
             return None, None
 
@@ -286,6 +302,75 @@ class rPPGAnalysis:
                 pairs.append((tr, next_pks[0]))
                 
         return peaks, troughs, pairs
+
+    def _get_gt_hr(self):
+        """Load the ground truth heart rate based on the selected source."""
+        if self.gt_hr == 'hr_data' and self.gt_hr_path:
+            try:
+                hr_values_all = np.loadtxt(self.gt_hr_path)
+                n_windows = len(hr_values_all) // int(self.hr_window_size * self.hr_data_sample_rate)
+                hr_values = []
+                for i in range(n_windows):
+                    segment = hr_values_all[i * int(self.hr_window_size * self.hr_data_sample_rate) : (i + 1) * int(self.hr_window_size * self.hr_data_sample_rate)]
+                    hr_values.append(np.mean(segment))
+                return np.array(hr_values)
+            except Exception as e:
+                print(f"Error reading HR data from {self.gt_hr_path}: {e}")
+                return None
+        elif self.gt_hr == 'ecg':
+            return self._estimate_hr_ecg()
+        elif self.gt_hr == 'ppg' and self.gt_ppg_path:
+            try:
+                ppg_signal = np.loadtxt(self.gt_ppg_path)
+                window_len_ppg = int(self.hr_window_size * self.gt_ppg_sample_rate)
+                n_windows_ppg = len(ppg_signal) // window_len_ppg
+                ppg_hr_values = []
+                for i in range(n_windows_ppg):
+                    segment = ppg_signal[i * window_len_ppg : (i + 1) * window_len_ppg]
+                    hr = self._calculate_fft_hr(segment)
+                    ppg_hr_values.append(hr)
+                return np.array(ppg_hr_values)
+            except Exception as e:
+                print(f"Error reading PPG data from {self.gt_ppg_path}: {e}")
+                return None
+        else:
+            print(f"Invalid HR ground truth source: {self.gt_hr}")
+            return None
+
+    def _get_gt_rr(self):
+        """Load the ground truth respiratory rate based on the selected source."""
+        if self.gt_rr == 'rr_impedance_data' and self.gt_rr_path:
+            try:
+                rr_values_all = np.loadtxt(self.gt_rr_path)
+                n_windows = len(rr_values_all) // int(self.rr_window_size * self.rr_data_sample_rate)
+                rr_values = []
+                for i in range(n_windows):
+                    segment = rr_values_all[i * int(self.rr_window_size * self.rr_data_sample_rate) : (i + 1) * int(self.rr_window_size * self.rr_data_sample_rate)]
+                    rr_values.append(np.mean(segment))
+                return np.array(rr_values)
+            except Exception as e:
+                print(f"Error reading RR data from {self.gt_rr_path}: {e}")
+                return None
+        elif self.gt_rr == 'impedance_signal' and self.gt_respiration_path:
+            return self._load_respiratory_signal()[0]
+        elif self.gt_rr == 'rr_co2_data' and self.gt_rr_path:
+            try:
+                rr_values = np.loadtxt(self.gt_rr_path)
+                return rr_values
+            except Exception as e:
+                print(f"Error reading RR data from {self.gt_rr_path}: {e}")
+                return None
+        elif self.gt_rr == 'ecg':
+            # Implement ECG-based RR estimation if needed.
+            print("ECG-based RR estimation not implemented.")
+            return None
+        elif self.gt_rr == 'ppg' and self.gt_ppg_path:
+            # Implement PPG-based RR estimation if needed.
+            print("PPG-based RR estimation not implemented.")
+            return None
+        else:
+            print(f"Invalid RR ground truth source: {self.gt_rr}")
+            return None
     
     def _calculate_SNR(self, pred_ppg_signal, hr_label):
         """Calculate SNR as the ratio of the area under the curve of the frequency spectrum 
@@ -559,28 +644,32 @@ class rPPGAnalysis:
 
         return rr_rppg
 
-    def compare_hr_rppg_ecg(self):
+    def calculate_hr_metrics(self):
+        """
+        Calculate HR metrics (MAE, RMSE, MAPE, SNR) for each rPPG method comparing to chosen reference (ECG, PPG, or HR data). 
+        Returns a dictionary with the results for each method.
+        """
 
         hr_results = {}
         window_len_rppg = int(self.hr_window_size * self.video_fps)
         
         for method in self.rppg_hr_values:
-            min_length = min(len(self.ecg_hr_values), len(self.rppg_hr_values[method]))
-            ecg_hr_aligned = self.ecg_hr_values[:min_length]
+            min_length = min(len(self.gt_hr_values), len(self.rppg_hr_values[method]))
+            gt_hr_aligned = self.gt_hr_values[:min_length]
             rppg_hr_aligned = self.rppg_hr_values[method][:min_length]
 
-            mae = mean_absolute_error(ecg_hr_aligned, rppg_hr_aligned)
-            rmse = np.sqrt(mean_squared_error(ecg_hr_aligned, rppg_hr_aligned))
-            mape = self.calculate_mape(ecg_hr_aligned, rppg_hr_aligned)
+            mae = mean_absolute_error(gt_hr_aligned, rppg_hr_aligned)
+            rmse = np.sqrt(mean_squared_error(gt_hr_aligned, rppg_hr_aligned))
+            mape = self.calculate_mape(gt_hr_aligned, rppg_hr_aligned)
 
             snr_values = []
             for win_idx in range(min_length):
-                if np.isnan(self.ecg_hr_values[win_idx]): continue
+                if np.isnan(self.gt_hr_values[win_idx]): continue
                 
                 start, end = win_idx * window_len_rppg, (win_idx + 1) * window_len_rppg
                 if end > len(self.rppg_signals[method]): break
                 
-                snr = self._calculate_SNR(self.rppg_signals[method][start:end], self.ecg_hr_values[win_idx])
+                snr = self._calculate_SNR(self.rppg_signals[method][start:end], self.gt_hr_values[win_idx])
                 snr_values.append(snr)
             if snr_values: avg_snr = np.mean(snr_values)
             
@@ -593,7 +682,10 @@ class rPPGAnalysis:
         
         return hr_results
         
-    def compare_rr_rppg_respiration(self):
+    def calculate_rr_metrics(self):
+        """
+        Calculate RR metrics (MAE, RMSE, MAPE) for each rPPG method comparing to the reference respiratory rate. 
+        Returns a dictionary with the results for each method."""
         rr_results = {}
         
         for method in self.rppg_rr_values:
@@ -895,10 +987,10 @@ class rPPGAnalysis:
 
         # Load signals and compute HR values.
         self.rppg_signals = self._load_rppg_signals()
-        self.ecg_hr_values = self._estimate_hr_ecg()
+        self.gt_hr_values = self._get_gt_hr()
         self.rppg_hr_values = self._estimate_hr_rppg()
-        self.hr_results = self.compare_hr_rppg_ecg()
+        self.hr_results = self.calculate_hr_metrics()
         self.correlation_results = self.compare_rppg_ppg()
-        self.gt_rr_values, self.ref_rr_signal = self._load_respiratory_signal()
+        self.gt_rr_values = self._get_gt_rr()
         self.rppg_rr_values = self._estimate_rr_rppg()
-        self.rr_results = self.compare_rr_rppg_respiration()
+        self.rr_results = self.calculate_rr_metrics()
